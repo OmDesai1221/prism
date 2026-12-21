@@ -41,6 +41,14 @@ It's free: it uses Google Gemini's free API tier, so there's no subscription and
 
 You need macOS 13 or later.
 
+### Install with Homebrew
+
+```bash
+brew install --cask omdesai1221/tap/prism
+```
+
+### Or build it from source
+
 ```bash
 git clone https://github.com/OmDesai1221/prism.git
 cd prism
