@@ -70,6 +70,10 @@ That's it. Type an idea, pick a mode, press **⌘↩**.
 
 Modes live in the `modes` list at the top of `Prism.swift`. Each one has a name, an SF Symbol, a question, a placeholder and a short hint telling Gemini what to focus on. You can also attach a full skill text with `skill:` and `skillName:` — Prism will tailor the prompt to it and append the skill word for word. Re-run `./install.sh` after editing.
 
+## Contributing
+
+Ideas, bug reports and new modes are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+
 ## License
 
 MIT
