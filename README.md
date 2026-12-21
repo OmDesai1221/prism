@@ -1,5 +1,7 @@
 # ✨ Prism
 
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple) ![Free](https://img.shields.io/badge/price-free-brightgreen) ![License: MIT](https://img.shields.io/github/license/OmDesai1221/prism) ![Release](https://img.shields.io/github/v/release/OmDesai1221/prism) ![Downloads](https://img.shields.io/github/downloads/OmDesai1221/prism/total) ![Stars](https://img.shields.io/github/stars/OmDesai1221/prism?style=social)
+
 **Rough idea in. Perfect prompt out.**
 
 Prism is a tiny liquid-glass widget that lives on your Mac desktop. Type a messy idea, press ⌘↩, and in about 3 seconds you get a clean, structured, ready-to-paste prompt for ChatGPT, Claude, Gemini or any other AI — already copied to your clipboard.
@@ -7,6 +9,8 @@ Prism is a tiny liquid-glass widget that lives on your Mac desktop. Type a messy
 It's free: it uses Google Gemini's free API tier, so there's no subscription and no per-prompt cost.
 
 ![Prism — rough idea in, perfect prompt out](docs/hero.png)
+
+⭐ If Prism saves you time, a star helps others find it.
 
 ## Why Prism
 
