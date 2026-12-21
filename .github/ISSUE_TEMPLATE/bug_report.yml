@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in Prism isn't working
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Prism
+        2. Type ...
+        3. Press ⌘↩
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: macOS version
+      placeholder: e.g. 15.2
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: Mac type
+      options:
+        - Apple Silicon
+        - Intel
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Prism version
+      placeholder: e.g. 1.0.1
+    validations:
+      required: true
