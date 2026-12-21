@@ -45,7 +45,7 @@ cd prism
 
 The first time, macOS may ask to install Apple's free Command Line Tools — click **Install**, then run `./install.sh` again. Prism builds on your Mac in about 30 seconds and opens on your desktop.
 
-Prefer a ready-made app? Download `Prism.zip` from the [Releases](../../releases) page, unzip it and move **Prism** to Applications. Because Prism isn't notarised by Apple, the first time you open it: right-click **Prism → Open → Open**.
+Prefer a ready-made app? Download `Prism.zip` from the [Releases](../../releases) page, unzip it and move **Prism** to Applications. Because Prism isn't notarised by Apple, macOS blocks it the first time. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
 ## Set up (1 minute)
 
