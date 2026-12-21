@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/OmDesai1221/prism/discussions
+    about: Questions and ideas to chat about go in Discussions.
