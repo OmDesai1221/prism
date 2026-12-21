@@ -38,7 +38,7 @@ It's free: it uses Google Gemini's free API tier, so there's no subscription and
 You need macOS 13 or later.
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/prism.git
+git clone https://github.com/OmDesai1221/prism.git
 cd prism
 ./install.sh
 ```
