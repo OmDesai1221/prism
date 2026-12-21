@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an idea for Prism
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    attributes:
+      label: What's your idea?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Why would it help?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Mode suggestion (optional)
+      description: If it's a new mode, share its name and hint text.
