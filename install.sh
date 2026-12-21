@@ -16,7 +16,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 echo "==> Building Prism (about 30 seconds)…"
 swiftc -O "$SRC" -o "$APP/Contents/MacOS/Prism" \
-  -framework Cocoa -framework Carbon -framework Security -framework ServiceManagement
+  -framework Cocoa -framework Carbon -framework Security -framework ServiceManagement \
+  -framework AVFoundation -framework Speech
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 pkill -x Prism 2>/dev/null || true
 rm -rf "/Applications/Prism.app"

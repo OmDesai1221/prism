@@ -5,6 +5,8 @@ import Cocoa
 import Carbon
 import Security
 import ServiceManagement
+import AVFoundation
+import Speech
 
 // MARK: - Task types
 
@@ -86,9 +88,34 @@ func withSkill(_ prompt: String, mode: Int) -> String {
 
 enum KeyStore {
     static let service = "app.prism.prompt.gemini"
-    static var base: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] }
-    static func get() -> String? {
-        var q = base
+    private static let retired = "retired-"
+    private static var known: String?                              // read once, then kept in memory while Prism runs
+
+    /// macOS asks for a password when one build opens a key saved by another, so every build keeps its own copy under this name
+    private static var mine: String {
+        let file = Bundle.main.executableURL.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
+        return "build-\((file?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+
+    /// Saved keys, newest first. Only looks at names and dates, so macOS never asks for a password here.
+    private static func saved() -> [(name: String, item: AnyObject)] {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecReturnAttributes as String: true, kSecReturnRef as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitAll]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let all = out as? [[String: Any]] else { return [] }
+        func date(_ d: [String: Any]) -> Date { d[kSecAttrModificationDate as String] as? Date ?? .distantPast }
+        return all.sorted { date($0) > date($1) }.compactMap { d in
+            let name = d[kSecAttrAccount as String] as? String ?? ""
+            guard !name.hasPrefix(retired), let item = d[kSecValueRef as String] else { return nil }
+            return (name, item as AnyObject)
+        }
+    }
+    private static func only(_ item: AnyObject) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecMatchItemList as String: [item]]
+    }
+    private static func open(_ item: AnyObject) -> String? {
+        var q = only(item)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
@@ -96,12 +123,36 @@ enum KeyStore {
               let s = String(data: d, encoding: .utf8), !s.isEmpty else { return nil }
         return s
     }
+    /// A build may not delete another build's key, but it may overwrite it (macOS ignores an empty value, so a word goes in)
+    private static func remove(_ item: AnyObject) {
+        if SecItemDelete(only(item) as CFDictionary) == errSecSuccess { return }
+        SecItemUpdate(only(item) as CFDictionary, [kSecValueData as String: Data("removed".utf8),
+                                                   kSecAttrAccount as String: retired + UUID().uuidString] as CFDictionary)
+    }
+
+    static var exists: Bool { known != nil || !saved().isEmpty }
+
+    static func get() -> String? {
+        if let k = known { return k }
+        let all = saved()
+        if let own = all.first(where: { $0.name == mine }), let s = open(own.item) { known = s; return s }
+        // First time after an update: macOS asks once here, then this build has its own copy
+        guard let newest = all.first(where: { $0.name != mine }), let s = open(newest.item) else { return nil }
+        set(s)
+        return s
+    }
     static func set(_ value: String?) {
-        SecItemDelete(base as CFDictionary)
-        guard let v = value, !v.isEmpty else { return }
-        var add = base
-        add[kSecValueData as String] = Data(v.utf8)
-        SecItemAdd(add as CFDictionary, nil)
+        known = nil
+        let name = mine
+        for own in saved() where own.name == name { remove(own.item) }
+        if let v = value, !v.isEmpty {
+            known = v
+            let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                      kSecAttrAccount as String: name, kSecValueData as String: Data(v.utf8)]
+            guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess,
+                  let own = saved().first(where: { $0.name == name }), open(own.item) == v else { return }   // keep the old copy if saving failed
+        }
+        for old in saved() where old.name != name { remove(old.item) }
     }
 }
 
@@ -725,6 +776,191 @@ final class ModeChip: HoverButton {
     }
 }
 
+// MARK: - Dictation (Apple's speech recognition, runs on this Mac; needs macOS 26)
+
+enum DictationError: Error { case noPermission, noMicrophone, noLanguage }
+
+#if compiler(>=6.2)   // older developer tools do not know this speech recogniser
+/// Turns microphone buffers into the format the recogniser wants. Used only from the audio thread.
+@available(macOS 26.0, *)
+final class AudioFeed: @unchecked Sendable {
+    private let format: AVAudioFormat
+    private let out: AsyncStream<AnalyzerInput>.Continuation
+    private let level: @Sendable (Float) -> Void
+    private var converter: AVAudioConverter?
+
+    init(format: AVAudioFormat, out: AsyncStream<AnalyzerInput>.Continuation, level: @escaping @Sendable (Float) -> Void) {
+        self.format = format; self.out = out; self.level = level
+    }
+
+    func push(_ buffer: AVAudioPCMBuffer) {
+        if let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+            var sum: Float = 0
+            for i in 0..<Int(buffer.frameLength) { let s = ch[i * buffer.stride]; sum += s * s }
+            let db = 10 * log10(max(sum / Float(buffer.frameLength), 1e-9))
+            level(min(max((db + 52) / 40, 0), 1))                  // quiet room = 0, clear speech = about 1
+        }
+        if converter?.inputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: format)
+            converter?.primeMethod = .none
+        }
+        let room = AVAudioFrameCount(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate) + 64
+        guard let converter, let ready = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: room) else { return }
+        var given = false
+        var error: NSError?
+        converter.convert(to: ready, error: &error) { _, status in
+            if given { status.pointee = .noDataNow; return nil }
+            given = true
+            status.pointee = .haveData
+            return buffer
+        }
+        if error == nil && ready.frameLength > 0 { out.yield(AnalyzerInput(buffer: ready)) }
+    }
+
+    func end() { out.finish() }
+
+    /// Lives here, away from the main thread's code, because the tap is called on the audio thread
+    func listen(to node: AVAudioInputNode) {
+        node.installTap(onBus: 0, bufferSize: 1024, format: node.outputFormat(forBus: 0)) { [self] buffer, _ in push(buffer) }
+    }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+final class Dictation {
+    /// All the words so far: the settled part, then the part that may still change
+    var onText: (String, String) -> Void = { _, _ in }
+    var onLevel: (Float) -> Void = { _ in }
+    var onDownload: () -> Void = {}
+    /// The microphone went away and no other one took over
+    var onInterrupted: () -> Void = {}
+
+    private var engine: AVAudioEngine?
+    private var feed: AudioFeed?
+    private var analyzer: SpeechAnalyzer?
+    private var reader: Task<Void, Error>?
+    private var watcher: NSObjectProtocol?
+
+    /// Returns once the microphone is live. Words then arrive through onText.
+    func start() async throws {
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw DictationError.noPermission }
+        try Task.checkCancellation()
+        let feed = try await prepare()
+        try Task.checkCancellation()
+
+        let engine = AVAudioEngine()
+        self.engine = engine
+        try openMicrophone(engine, feed)
+        // Switching microphones (AirPods in or out) stops the engine: carry on with the new one
+        watcher = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let engine = self.engine, let feed = self.feed else { return }
+                do { try self.openMicrophone(engine, feed) } catch { self.onInterrupted() }
+            }
+        }
+    }
+
+    private func openMicrophone(_ engine: AVAudioEngine, _ feed: AudioFeed) throws {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw DictationError.noMicrophone }
+        feed.listen(to: engine.inputNode)
+        engine.prepare()
+        try engine.start()
+    }
+
+    /// Everything except the microphone
+    func prepare() async throws -> AudioFeed {
+        var found = await SpeechTranscriber.supportedLocale(equivalentTo: .current)
+        if found == nil { found = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) }
+        guard let locale = found else { throw DictationError.noLanguage }
+        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                            reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            onDownload()                                           // only the first time
+            try await request.downloadAndInstall()
+        }
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw DictationError.noLanguage }
+        let (stream, out) = AsyncStream<AnalyzerInput>.makeStream()
+        let feed = AudioFeed(format: format, out: out) { [weak self] v in
+            DispatchQueue.main.async { self?.onLevel(v) }
+        }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        self.feed = feed
+        self.analyzer = analyzer
+        reader = Task { [weak self] in
+            var settled = ""
+            for try await result in transcriber.results {
+                let words = String(result.text.characters)
+                if result.isFinal { settled += words }
+                self?.onText(settled, result.isFinal ? "" : words)
+            }
+        }
+        try await analyzer.start(inputSequence: stream)
+        return feed
+    }
+
+    /// Switches the microphone off, then waits for the last words to settle
+    func finish() async {
+        closeMicrophone()
+        feed?.end()
+        try? await analyzer?.finalizeAndFinishThroughEndOfInput()
+        _ = await reader?.result
+    }
+
+    func cancel() async {
+        closeMicrophone()
+        feed?.end()
+        reader?.cancel()
+        await analyzer?.cancelAndFinishNow()
+    }
+
+    private func closeMicrophone() {
+        if let w = watcher { NotificationCenter.default.removeObserver(w); watcher = nil }
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+    }
+}
+#endif
+
+/// The sound wave shown while Prism is listening
+final class WaveView: NSView {
+    var color: NSColor = .white
+    private var target: CGFloat = 0, current: CGFloat = 0
+    private var bars: [CGFloat] = []
+    private var timer: Timer?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    func feed(_ v: Float) { target = CGFloat(v) }
+    func run(_ on: Bool) {
+        timer?.invalidate(); timer = nil
+        isHidden = !on
+        target = 0; current = 0; bars = []
+        guard on else { return }
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.step() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+    private func step() {
+        current += (target - current) * 0.45
+        bars.append(current)
+        let fits = Int(bounds.width / 5)
+        if bars.count > fits { bars.removeFirst(bars.count - fits) }
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let fits = Int(bounds.width / 5)
+        for i in 0..<fits {                                        // newest sound on the right
+            let j = bars.count - fits + i
+            let v = j >= 0 ? bars[j] : 0
+            let h = max(3, v * bounds.height)
+            color.withAlphaComponent(0.25 + 0.7 * min(v * 1.5, 1)).setFill()
+            NSBezierPath(roundedRect: NSRect(x: CGFloat(i) * 5, y: (bounds.height - h) / 2, width: 3, height: h), xRadius: 1.5, yRadius: 1.5).fill()
+        }
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate {
@@ -745,6 +981,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var hotKeyRef: EventHotKeyRef?
     var accent = fallbackAccent
     var busy = false
+    // Voice
+    enum Voice { case off, starting, listening, finishing }
+    var voice = Voice.off
+    var mic: RoundButton!
+    var wave: WaveView!
+    var dictation: AnyObject?
+    var voiceTask: Task<Void, Never>?
+    var voiceRange = NSRange()                                     // where the live words sit in the box
+    var voiceStart = 0
+    var voiceOriginal = "", voiceWords = ""
+    var silence: Timer?
+    var escape: Any?
     var compactHeight: CGFloat = 304
     var cardOn: [NSLayoutConstraint] = []
     var cardOff: [NSLayoutConstraint] = []
@@ -910,7 +1158,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         spinner.isDisplayedWhenStopped = false
         spinner.appearance = NSAppearance(named: .darkAqua)
         let shortcut = label("⌘↩", size: 11, weight: .medium, alpha: 0.5)
-        for v in [inScroll, placeholder!, plus, send!, spinner!, shortcut] as [NSView] {
+        mic = RoundButton(symbol: "mic", label: "Speak your idea (⌘D)", size: 30, filled: false, target: self, action: #selector(micTapped))
+        mic.keyEquivalent = "d"
+        mic.keyEquivalentModifierMask = [.command]
+        mic.isHidden = true
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) { mic.isHidden = false }
+        #endif
+        wave = WaveView()
+        wave.isHidden = true
+        for v in [inScroll, placeholder!, plus, send!, spinner!, shortcut, mic!, wave!] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             bar.addSubview(v)
         }
@@ -997,6 +1254,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             spinner.centerYAnchor.constraint(equalTo: send.centerYAnchor),
             shortcut.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -8),
             shortcut.centerYAnchor.constraint(equalTo: send.centerYAnchor),
+            mic.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor, constant: -8),
+            mic.centerYAnchor.constraint(equalTo: send.centerYAnchor),
+            wave.leadingAnchor.constraint(equalTo: plus.trailingAnchor, constant: 8),
+            wave.trailingAnchor.constraint(equalTo: mic.leadingAnchor, constant: -10),
+            wave.centerYAnchor.constraint(equalTo: send.centerYAnchor),
+            wave.heightAnchor.constraint(equalToConstant: 24),
 
             chipRow.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 12),
             chipRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: pad),
@@ -1047,7 +1310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         for c in chips { c.isOn = c.tag == mode }
         if chips.indices.contains(mode) { chips[mode].scrollToVisible(chips[mode].bounds.insetBy(dx: -20, dy: 0)) }
         theme.show(mode, animated: animated)
-        if !busy && resultCard.isHidden { headline.stringValue = m.question }
+        if !busy && voice == .off && resultCard.isHidden { headline.stringValue = m.question }
         placeholder.stringValue = m.placeholder
         if animated {
             let t = CATransition()
@@ -1070,7 +1333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func updateNote() {
-        if KeyStore.get() == nil {
+        if !KeyStore.exists {
             setNote("Add your free Gemini key to start", symbol: "key.fill", color: accent)
         } else if output.string.isEmpty {
             setNote("Pick a type, type your idea, press ⌘↩")
@@ -1080,7 +1343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func noteTapped() {
-        if KeyStore.get() == nil { askForKey(); return }
+        if !KeyStore.exists { askForKey(); return }
         if !output.string.isEmpty { setResult(resultCard.isHidden, animate: true); updateNote() }
     }
 
@@ -1132,12 +1395,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(input)
-        input.selectAll(nil)
+        if voice == .off { input.selectAll(nil) }
     }
 
     // MARK: Actions
 
     @objc func clearInput() {
+        cancelVoice()
         input.string = ""
         output.string = ""
         defaults.set("", forKey: "lastResult")
@@ -1150,7 +1414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func textDidBeginEditing(_ notification: Notification) { bar.glow(true, color: accent) }
-    func textDidEndEditing(_ notification: Notification) { bar.glow(false, color: accent) }
+    func textDidEndEditing(_ notification: Notification) { if voice == .off { bar.glow(false, color: accent) } }
 
     func textDidChange(_ notification: Notification) {
         placeholder.isHidden = !input.string.isEmpty
@@ -1166,6 +1430,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func engineer() {
         guard !busy else { return }
+        if voice == .listening { finishVoice { [weak self] in self?.engineer() }; return }
+        guard voice == .off else { return }
         let rough = input.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rough.isEmpty else { shake(); window.makeFirstResponder(input); return }
         guard let key = KeyStore.get() else { askForKey(); return }
@@ -1206,6 +1472,170 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         a.values = [0, -8, 8, -6, 6, -3, 3, 0]
         a.duration = 0.4
         bar.layer?.add(a, forKey: "shake")
+    }
+
+    // MARK: Voice
+
+    @MainActor @objc func micTapped() {
+        switch voice {
+        case .off: startVoice()
+        case .starting: cancelVoice()
+        case .listening: finishVoice()
+        case .finishing: break
+        }
+    }
+
+    @MainActor func startVoice() {
+        #if compiler(>=6.2)
+        guard #available(macOS 26.0, *), voice == .off, !busy else { return }
+        let d = Dictation()
+        dictation = d
+        voice = .starting
+        voiceRange = input.selectedRange()
+        voiceOriginal = (input.string as NSString).substring(with: voiceRange)
+        voiceStart = voiceRange.location
+        voiceWords = ""
+        input.isEditable = false                                   // the words have the box to themselves until you stop
+        showVoice()
+        setNote("Getting the microphone ready…", symbol: "mic.fill", color: accent)
+        d.onText = { [weak self, weak d] settled, guess in
+            guard let self, let d, self.dictation === d else { return }
+            self.showWords(settled, guess)
+        }
+        d.onLevel = { [weak self] v in self?.wave.feed(v) }
+        d.onDownload = { [weak self] in
+            self?.setNote("Getting Apple's speech model, first time only…", symbol: "arrow.down.circle", color: self?.accent)
+        }
+        d.onInterrupted = { [weak self] in self?.finishVoice() }
+        voiceTask = Task { @MainActor [weak self] in
+            do {
+                try await d.start()
+                guard let self, self.dictation === d else { await d.cancel(); return }
+                self.voice = .listening
+                self.showVoice()
+                self.setNote("Speak now. Click ■ or press Esc when you're done", symbol: "mic.fill", color: self.accent)
+                self.waitForSilence()
+            } catch {
+                await d.cancel()
+                guard let self, self.dictation === d else { return }
+                self.endVoice(keep: false)
+                switch error {
+                case DictationError.noPermission:
+                    self.setNote("Allow Prism in System Settings › Privacy › Microphone", symbol: "mic.slash.fill", color: .systemOrange)
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+                case DictationError.noMicrophone:
+                    self.setNote("No microphone found", symbol: "mic.slash.fill", color: .systemOrange)
+                case DictationError.noLanguage:
+                    self.setNote("Voice isn't available on this Mac", symbol: "mic.slash.fill", color: .systemOrange)
+                default:
+                    self.setNote("Voice didn't start. Try again", symbol: "mic.slash.fill", color: .systemOrange)
+                }
+            }
+        }
+        #endif
+    }
+
+    func finishVoice(then next: (() -> Void)? = nil) {
+        #if compiler(>=6.2)
+        guard #available(macOS 26.0, *), voice == .listening, let d = dictation as? Dictation else { return }
+        voice = .finishing
+        silence?.invalidate()
+        showVoice()
+        Task { @MainActor [weak self] in
+            await d.finish()
+            guard let self, self.dictation === d else { return }
+            let heard = !self.voiceWords.isEmpty
+            self.endVoice(keep: true)
+            if heard { self.updateNote() } else { self.setNote("Didn't catch any words. Try again", symbol: "mic.slash.fill", color: .systemOrange) }
+            if heard { next?() }
+        }
+        #endif
+    }
+
+    /// Stops at once and puts the box back as it was
+    func cancelVoice() {
+        #if compiler(>=6.2)
+        guard #available(macOS 26.0, *), voice != .off, let d = dictation as? Dictation else { return }
+        voiceTask?.cancel()
+        endVoice(keep: false)
+        updateNote()
+        Task { await d.cancel() }
+        #endif
+    }
+
+    /// Puts the box back, then adds the words as one normal edit
+    func endVoice(keep: Bool) {
+        let words = voiceWords
+        silence?.invalidate(); silence = nil
+        input.textStorage?.replaceCharacters(in: voiceRange, with: styled(voiceOriginal, alpha: 1))
+        voice = .off
+        dictation = nil
+        voiceTask = nil
+        input.isEditable = true
+        let place = NSRange(location: voiceStart, length: (voiceOriginal as NSString).length)
+        input.setSelectedRange(place)
+        if keep && !words.isEmpty { input.insertText(words, replacementRange: place) }
+        placeholder.isHidden = !input.string.isEmpty
+        showVoice()
+        window.makeFirstResponder(input)
+    }
+
+    func styled(_ s: String, alpha: CGFloat) -> NSAttributedString {
+        NSAttributedString(string: s, attributes: [.foregroundColor: NSColor.white.withAlphaComponent(alpha), .font: NSFont.systemFont(ofSize: 15)])
+    }
+
+    /// Live words: settled ones in white, ones that may still change dimmed
+    func showWords(_ settled: String, _ guess: String) {
+        guard voice == .listening || voice == .finishing || voice == .starting, let store = input.textStorage else { return }
+        let lead = String((settled + guess).drop { $0.isWhitespace })
+        guard !lead.isEmpty else { return }
+        let all = store.string as NSString
+        let end = voiceRange.location + voiceRange.length
+        let gap = voiceStart > 0 && !isSpace(all.character(at: voiceStart - 1)) ? " " : ""
+        let tail = end < all.length && !isSpace(all.character(at: end)) ? " " : ""
+        let words = gap + lead + tail
+        if words != voiceWords, voice == .listening { waitForSilence() }
+        voiceWords = words
+        let text = NSMutableAttributedString(attributedString: styled(words, alpha: 1))
+        let dim = min((guess as NSString).length, (lead as NSString).length)
+        text.addAttribute(.foregroundColor, value: NSColor.white.withAlphaComponent(0.55),
+                          range: NSRange(location: text.length - (tail as NSString).length - dim, length: dim))
+        store.replaceCharacters(in: voiceRange, with: text)
+        voiceRange = NSRange(location: voiceStart, length: text.length)
+        placeholder.isHidden = true
+        input.scrollRangeToVisible(NSRange(location: voiceStart + text.length, length: 0))
+    }
+
+    func isSpace(_ c: unichar) -> Bool { Unicode.Scalar(c).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false }
+
+    /// Never leaves the microphone on by accident: a minute without words switches it off
+    func waitForSilence() {
+        silence?.invalidate()
+        silence = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in self?.finishVoice() }
+    }
+
+    func showVoice() {
+        let on = voice != .off
+        mic.image = NSImage(systemSymbolName: on ? "stop.fill" : "mic", accessibilityDescription: on ? "Stop" : "Speak")?
+            .withSymbolConfiguration(.init(pointSize: on ? 11 : 14, weight: on ? .bold : .regular))
+        mic.toolTip = on ? "Stop (Esc)" : "Speak your idea (⌘D)"
+        mic.fill = on ? accent.withAlphaComponent(0.9) : .clear
+        if voice == .listening { wave.color = accent; wave.run(true) } else { wave.run(false) }
+        bar.glow(on || window.firstResponder === input, color: accent)
+        switch voice {
+        case .off: headline.stringValue = resultCard.isHidden ? modes[mode].question : "Here's your prompt"
+        case .starting: headline.stringValue = "One moment…"
+        case .listening, .finishing: headline.stringValue = "Listening…"
+        }
+        if on && escape == nil {
+            escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+                guard e.keyCode == UInt16(kVK_Escape), let self else { return e }
+                if self.voice == .starting { self.cancelVoice() } else { self.finishVoice() }
+                return nil
+            }
+        } else if !on, let e = escape {
+            NSEvent.removeMonitor(e); escape = nil
+        }
     }
 
     // MARK: Gemini key
