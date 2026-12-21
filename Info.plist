@@ -6,9 +6,11 @@
   <key>CFBundleIdentifier</key><string>app.prism.prompt</string>
   <key>CFBundleExecutable</key><string>Prism</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Prism listens only while the mic button is on, to turn your voice into text.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Prism turns your voice into text on this Mac.</string>
 </dict></plist>

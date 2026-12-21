@@ -17,6 +17,7 @@ It's free: it uses Google Gemini's free API tier, so there's no subscription and
 - **Better answers from any AI.** Every prompt comes out in the same proven shape: Role, Context, Task (numbered steps), Constraints, Output format and Quality checks.
 - **Lives on your desktop.** Sits on your wallpaper like a widget, stays out of the way, and pops up anywhere with **⌃⌥P**.
 - **Matches your Mac.** Real Liquid Glass on macOS 26+, with a glow colour picked from your wallpaper.
+- **Speak instead of typing** (macOS 26+). Click the mic or press **⌘D** and your words appear as you talk. Apple's speech recognition does this on your Mac.
 - **Eight task modes**, each with its own animated background:
 
 | Mode | Use it for |
@@ -33,7 +34,7 @@ It's free: it uses Google Gemini's free API tier, so there's no subscription and
 ![The eight modes](docs/modes.png)
 
 - **Light.** About 30–40 MB of memory and ~0% CPU while idle. Animations run on the GPU and pause when the widget is covered.
-- **Private.** Only the text you type is sent, and only to Google Gemini when you press send. Your key is kept in your Mac's Keychain. No tracking, no analytics.
+- **Private.** Only the text in the box is sent, and only to Google Gemini when you press send. Your key is kept in your Mac's Keychain. No tracking, no analytics.
 
 ![A finished prompt, copied and ready to paste](docs/result.png)
 
@@ -70,6 +71,8 @@ That's it. Type an idea, pick a mode, press **⌘↩**.
 ## Tips
 
 - **⌃⌥P** shows or hides Prism from any app.
+- **⌘D** starts voice typing; **Esc** stops it, and **⌘↩** stops it and writes the prompt. It switches off after a minute without words.
+- After an update, macOS may ask for your password once so the new version can open your saved Gemini key.
 - **✕ Clear** wipes the idea and the prompt; **Copy** copies it again.
 - The ✨ wand in the menu bar has: Keep on top, Open at login, Match wallpaper colour, Change or remove your Gemini key, Quit.
 - On Gemini's free tier, Google may use what you send to improve its products — don't paste passwords or confidential data.
