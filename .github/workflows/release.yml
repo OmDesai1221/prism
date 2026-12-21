@@ -13,7 +13,8 @@ jobs:
         run: |
           mkdir -p build/Prism.app/Contents/MacOS build/Prism.app/Contents/Resources
           cp Info.plist build/Prism.app/Contents/Info.plist
-          swiftc -O Prism.swift -o build/Prism.app/Contents/MacOS/Prism -framework Cocoa -framework Carbon -framework Security -framework ServiceManagement
+          for a in arm64 x86_64; do swiftc -O -target $a-apple-macos13.0 Prism.swift -o build/Prism-$a -framework Cocoa -framework Carbon -framework Security -framework ServiceManagement; done
+          lipo -create build/Prism-arm64 build/Prism-x86_64 -output build/Prism.app/Contents/MacOS/Prism
           codesign --force --sign - build/Prism.app
           cd build && ditto -c -k --keepParent Prism.app Prism.zip
       - name: Attach to release
